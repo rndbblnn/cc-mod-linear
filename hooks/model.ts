@@ -118,7 +118,35 @@ const num = (id: string) => Number(id.split('-').pop()) || 0
 
 export const isClosed = (t: string) => t === 'completed' || t === 'canceled' || t === 'duplicate'
 
-export function childrenOf(issues: readonly Issue[]): Map<string, Issue[]> {
+/** How siblings are ordered: by workflow state, or by the `P<n>[.<n>…]` phase tag in the title. */
+export type SortBy = 'status' | 'title'
+
+/** The `P3.10` in `[midas-sync] P3.10 — …` as `[3, 10]`; undefined when the title has none. */
+export function titleRank(title: string): number[] | undefined {
+  const m = title.match(/(?:^|[\s\]])P(\d+(?:\.\d+)*)\b/)
+  return m ? m[1]!.split('.').map(Number) : undefined
+}
+
+function byRank(a: number[], b: number[]): number {
+  for (let k = 0; k < Math.max(a.length, b.length); k++) {
+    const d = (a[k] ?? -1) - (b[k] ?? -1)
+    if (d) return d
+  }
+  return 0
+}
+
+const byStatus = (a: Issue, b: Issue) => (TYPE_RANK[a.statusType] ?? 9) - (TYPE_RANK[b.statusType] ?? 9) || num(a.id) - num(b.id)
+
+/** Untagged issues follow the tagged ones, in status order. */
+function byTitle(a: Issue, b: Issue): number {
+  const ra = titleRank(a.title)
+  const rb = titleRank(b.title)
+  if (ra && rb) return byRank(ra, rb) || num(a.id) - num(b.id)
+  if (ra || rb) return ra ? -1 : 1
+  return byStatus(a, b)
+}
+
+export function childrenOf(issues: readonly Issue[], sort: SortBy = 'status'): Map<string, Issue[]> {
   const ids = new Set(issues.map(i => i.id))
   const m = new Map<string, Issue[]>()
   for (const i of issues) {
@@ -127,22 +155,21 @@ export function childrenOf(issues: readonly Issue[]): Map<string, Issue[]> {
     list.push(i)
     m.set(i.parentId, list)
   }
-  for (const list of m.values())
-    list.sort((a, b) => (TYPE_RANK[a.statusType] ?? 9) - (TYPE_RANK[b.statusType] ?? 9) || num(a.id) - num(b.id))
+  for (const list of m.values()) list.sort(sort === 'title' ? byTitle : byStatus)
   return m
 }
 
 export type Row = { issue: Issue; depth: number; kids: number; guide: string }
 
 /**
- * The tree in drawing order, depth first, active work first among siblings.
+ * The tree in drawing order, depth first, siblings in `sort` order.
  * `guide` is the connector drawn before a row (`│  ├─ `), relative to the root's
  * children; the root's own is empty.
  */
-export function rows(issues: readonly Issue[], rootId: string | null): Row[] {
+export function rows(issues: readonly Issue[], rootId: string | null, sort: SortBy = 'status'): Row[] {
   const root = issues.find(i => i.id === rootId) ?? issues[0]
   if (!root) return []
-  const kids = childrenOf(issues)
+  const kids = childrenOf(issues, sort)
   const out: Row[] = []
   const seen = new Set<string>()
   const walk = (i: Issue, depth: number, stem: string, last: boolean) => {
@@ -294,24 +321,25 @@ export function pickable(list: readonly TeamStatus[]): TeamStatus[] {
 }
 const PICK_RANK: Record<string, number> = { triage: 0, backlog: 1, unstarted: 2, started: 3, completed: 4, canceled: 5, duplicate: 6 }
 
-/** Parses the issue identifier out of `/linear` args or a Linear URL. */
-export function parseIssueRef(s: string): string | undefined {
+/** Parses the issue identifier out of `/linear` args or a Linear URL; a bare number takes `team`'s key. */
+export function parseIssueRef(s: string, team?: string): string | undefined {
   const m = s.match(/\b([A-Za-z][A-Za-z0-9]{0,9}-\d+)\b/)
-  return m ? m[1]!.toUpperCase() : undefined
+  if (m) return m[1]!.toUpperCase()
+  const n = s.trim().match(/^#?(\d+)$/)
+  return n && team ? `${team.toUpperCase()}-${n[1]}` : undefined
 }
 
 // ── What Claude reads ─────────────────────────────────────────────────
 
 /**
- * The system prompt section. Stable while the root is: it names the root and the
- * rules, never the statuses, so a refresh never busts the prompt cache.
+ * The tracking rules, carried in the `tree` tool's description rather than a
+ * `prompt.compose` section: on Team/Enterprise orgs the built-in
+ * cc-plugin-sec-default seats outermost and never runs a person's prompt.compose hooks.
  */
-export function promptSection(root: Issue | undefined, rootId: string, server: string, plugin: string): string {
+export function trackingRules(server: string, plugin: string): string {
   const t = (name: string) => `mcp__${server}__${name}`
   return [
-    `# Tracked Linear hierarchy`,
-    `The person is tracking Linear issue ${rootId}${root ? ` "${root.title}"` : ''} and all its sub-issues in a panel beside the chat.`,
-    `Call mcp__${plugin}__tree for the current hierarchy and statuses before deciding what to update. Keep Linear in step with the work:`,
+    `While the person tracks a Linear issue in the panel, call mcp__${plugin}__tree for the current hierarchy and statuses before deciding what to update. Keep Linear in step with the work:`,
     `- Before you start implementing one of these issues, call mcp__${plugin}__focus with its id; if it is in Triage/Backlog/Todo, move it to In Progress with ${t('save_issue')} (state).`,
     `- When an MR/PR for it is opened, move it to In Review (if the team has that state) and attach the link (${t('save_issue')} links).`,
     `- Add a short ${t('save_comment')} for notable findings, blockers or scope changes, not for routine progress.`,
@@ -320,8 +348,15 @@ export function promptSection(root: Issue | undefined, rootId: string, server: s
 }
 
 /** The tree as text for the `tree` tool: one line per issue, indented. */
-export function treeText(issues: readonly Issue[], rootId: string, focus: Focus | null, refreshedAt: number, at: number): string {
-  const lines = rows(issues, rootId).map(({ issue: i, depth }) => {
+export function treeText(
+  issues: readonly Issue[],
+  rootId: string,
+  focus: Focus | null,
+  refreshedAt: number,
+  at: number,
+  sort: SortBy = 'status',
+): string {
+  const lines = rows(issues, rootId, sort).map(({ issue: i, depth }) => {
     const r = rollup(issues, i.id)
     const sub = r.total ? ` [${r.closed}/${r.total} closed]` : ''
     const who = i.assignee ? ` @${i.assignee}` : ''

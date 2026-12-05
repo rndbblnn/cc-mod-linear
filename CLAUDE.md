@@ -6,7 +6,7 @@ A Claude Code **mod** (hooks module). Load the `plugin-authoring` skill before c
 ## Layout
 - `hooks/model.ts` — pure: MCP result parsing, tree walk (`fetchTree`, injected `McpCall`), ordering,
   rollups, diffs, labels, the prompt section and the `tree` tool text. Unit-tested.
-- `hooks/register.tsx` — `/linear` command, `tree` + `focus` tools, `prompt.compose` section, a
+- `hooks/register.tsx` — `/linear` command, `tree` + `focus` tools (tracking rules in `tree`'s description), a
   `tool.call` watch on the Linear MCP's `save_issue`/`save_comment`, 1 s clock (poll + status line),
   `ui.render` Pane `linear`.
 - `types/index.d.ts` — `$.state` contract. Change a value's fields → bump its `shape` tag.
@@ -16,9 +16,9 @@ A Claude Code **mod** (hooks module). Load the `plugin-authoring` skill before c
   closure inside `register`). Options live in the module-level `cfg`, set as `register` runs.
 - Linear is reached with `$.mcp.call(server, tool, args)` — the engine's own MCP connection; the
   results are a JSON text block (`parseResult`).
-- The prompt section must stay stable while the root is (no statuses in it): it sits in the system
-  prompt and any change invalidates the conversation's prompt cache.
-- A `prompt.compose` test input needs `promptModel` and friends; `clock.every` must be mocked.
+- No `prompt.compose` hook: `cc-plugin-sec-default` skips installed plugins' prompt.compose on
+  Team/Enterprise orgs. Tool descriptions must stay static (no root, no statuses): they are cached.
+- `clock.every` must be mocked in tests.
 - A `Button`'s children may only be strings and `Text`, so a tree row is one line of padded text
   (`fit`), not a flex row. Build JSX lists as a `RenderChildren[]` outside the JSX: a `.map` nested in
   JSX children can blow up tsc's inference.

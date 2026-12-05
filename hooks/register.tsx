@@ -16,12 +16,13 @@ import {
   isClosed,
   legend,
   parseIssueRef,
+  type SortBy,
   parseResult,
   pickable,
-  promptSection,
   readyToClose,
   rollup,
   rows,
+  trackingRules,
   treeText,
   type Row,
   upsert,
@@ -61,7 +62,7 @@ let sessionCwd = ''
 const errText = (err: unknown) => (err instanceof Error ? err.message : String(err))
 
 /** Options, set as `register` runs. */
-const cfg = { server: 'linear', refreshMs: 90_000, instruct: true }
+const cfg = { server: 'linear', refreshMs: 90_000, instruct: true, team: '', sort: 'status' as SortBy, chromeProfile: '' }
 
 function mcp($: EngineInterface): McpCall {
   return (tool, args) => $.mcp.call(cfg.server, tool, args)
@@ -185,6 +186,12 @@ async function comment($: EngineInterface, issue: Issue, body: string): Promise<
 }
 
 async function openUrl($: EngineInterface, url: string) {
+  if (cfg.chromeProfile) {
+    try {
+      const r = await $.process.run(['google-chrome', `--profile-directory=${cfg.chromeProfile}`, url], { timeoutMs: 5000 })
+      if (r.exitCode === 0) return
+    } catch {}
+  }
   try {
     const r = await $.process.run(['xdg-open', url], { timeoutMs: 5000 })
     if (r.exitCode !== 0) throw new Error(r.stderr.trim() || `exit ${r.exitCode}`)
@@ -197,13 +204,33 @@ async function openUrl($: EngineInterface, url: string) {
   }
 }
 
-async function statusLine($: EngineInterface) {
+/** A pressed tree row: the issue in Linear; its detail view when Linear gave no URL. */
+async function openIssue($: EngineInterface, id: string) {
+  const url = (await read($, issues)).find(i => i.id === id)?.url
+  if (url) await openUrl($, url)
+  else await update($, selected, () => id)
+}
+
+/** The status line entry: "◐ ENG-1 2/5 · on ENG-3", undefined while nothing is tracked. */
+async function statusText($: EngineInterface): Promise<string | undefined> {
   const id = await read($, root)
-  if (!id) return $.ui.status(undefined)
-  const list = await read($, issues)
-  const r = rollup(list, id)
+  if (!id) return undefined
+  const r = rollup(await read($, issues), id)
   const f = await read($, focus)
-  $.ui.status(`◐ ${id} ${r.closed}/${r.total}${f ? ` · on ${f.id}` : ''} · /linear`)
+  const done = r.total > 0 && r.closed === r.total
+  return `${SGR(done ? 32 : 36, done ? '●' : '◐')} ${id}${r.total ? ` ${r.closed}/${r.total}` : ''}${f ? ` · on ${f.id}` : ''}`
+}
+
+const SGR = (n: number, s: string) => `\x1b[${n}m${s}\x1b[0m`
+const visible = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, '').replace(/\x1b\]8;[^\x07\x1b]*(\x07|\x1b\\)/g, '').length
+/** Adds `seg` to the status line's text: on the first row with room for it, else on a row of its own. */
+function withSegment(text: string | null, seg: string, columns: number): string {
+  if (!text) return seg
+  const lines = text.split('\n')
+  const at = lines.findIndex(l => visible(l) + 3 + visible(seg) <= columns - 2)
+  if (at < 0) return `${text}\n${seg}`
+  lines[at] = `${lines[at]} ${SGR(2, '│')} ${seg}`
+  return lines.join('\n')
 }
 
 type Els = { Text: any; Button: any }
@@ -265,21 +292,26 @@ export const register: Register = (on, options) => {
   cfg.server = typeof options.mcpServer === 'string' && options.mcpServer.trim() ? options.mcpServer.trim() : 'linear'
   cfg.refreshMs = (Number.isFinite(n) && n >= 0 ? n : 90) * 1000
   cfg.instruct = options.instructClaude !== false && options.instructClaude !== 'false'
+  cfg.sort = options.sortBy === 'title' ? 'title' : 'status'
+  cfg.chromeProfile = typeof options.chromeProfile === 'string' ? options.chromeProfile.trim() : ''
+  cfg.team = typeof options.defaultTeam === 'string' ? options.defaultTeam.trim() : ''
   const { server, refreshMs, instruct } = cfg
   const linearTool = (name: string) => `mcp__${server.replace(/[^A-Za-z0-9_-]/g, '_')}__${name}`
 
   on('session.start', async ($, e, next) => {
     const started = await next(e)
     sessionCwd = e.cwd
+    $.ui.status(undefined)
     await $.command.register({
       name: 'linear',
       description:
-        'Linear hierarchy panel: `/linear ENG-123` tracks a parent issue, `/linear` shows/hides, `/linear refresh`, `/linear stop`',
+        'Linear hierarchy panel: `/linear ENG-123` tracks a parent issue, `/linear show ENG-124` opens one issue\'s detail (status, comment), `/linear` shows/hides, `/linear refresh`, `/linear stop`',
     })
     await $.tool.register({
       name: 'tree',
       description:
-        'The tracked Linear hierarchy (parent issue + every sub-issue) with current statuses, assignees, closed/total rollups and the issue you are focused on. Read it before updating Linear.',
+        'The tracked Linear hierarchy (parent issue + every sub-issue) with current statuses, assignees, closed/total rollups and the issue you are focused on. Read it before updating Linear.' +
+        (instruct ? `\n\n${trackingRules(server, PLUGIN)}` : ''),
       inputSchema: { type: 'object', properties: { refresh: { type: 'boolean', description: 'Re-read from Linear first (slower).' } } },
     })
     await $.tool.register({
@@ -310,7 +342,6 @@ export const register: Register = (on, options) => {
       void (async () => {
         tick++
         if (tick % 10 === 0) await update($, now, () => Date.now())
-        if (tick % 5 === 0) await statusLine($)
         const id = await read($, root)
         if (!id || !refreshMs || refreshing) return
         if (Date.now() - (await read($, refreshedAt)) >= refreshMs) await refresh($)
@@ -333,11 +364,18 @@ export const register: Register = (on, options) => {
       await update($, selected, () => null)
       await update($, focus, () => null)
       if (sessionCwd) await $.store.delete(`root:${sessionCwd}`)
-      $.ui.status(undefined)
       await $.ui.close({ id: PANE })
       return { text: 'Stopped tracking Linear.' }
     }
-    const ref = parseIssueRef(arg)
+    const show = arg.match(/^show\s+(.+)$/i)
+    if (show) {
+      const id = parseIssueRef(show[1]!, cfg.team)
+      if (!id || !(await read($, issues)).some(i => i.id === id)) return { text: `${show[1]} is not in the tracked hierarchy.` }
+      await openPane($, true)
+      await update($, selected, () => id)
+      return { text: `Showing ${id}.` }
+    }
+    const ref = parseIssueRef(arg, cfg.team)
     if (ref) {
       await openPane($, true)
       await track($, ref)
@@ -345,7 +383,7 @@ export const register: Register = (on, options) => {
       if (err) return { text: `Tracking ${ref}, but Linear answered: ${err}` }
       return { text: `Tracking ${ref}: ${(await read($, issues)).length} issues.` }
     }
-    if (arg) return { text: `Not an issue id: ${arg}. Usage: /linear ENG-123 | refresh | stop` }
+    if (arg) return { text: `Not an issue id: ${arg}. Usage: /linear ENG-123 | show ENG-124 | refresh | stop` }
     if ((await $.ui.panes()).some(p => p.id === PANE)) {
       await $.ui.close({ id: PANE })
       return { text: 'Linear panel closed.' }
@@ -354,37 +392,24 @@ export const register: Register = (on, options) => {
     return { text: (await read($, root)) ? 'Linear panel opened.' : 'Linear panel opened. `/linear ENG-123` to track a parent issue.' }
   })
 
-  on('prompt.compose', async ($, e, next) => {
-    const composed = await next(e)
-    const id = instruct ? await read($, root) : null
-    if (!id) return composed
-    const r = (await read($, issues)).find(i => i.id === id)
-    return {
-      ...composed,
-      sections: [...composed.sections, { id: `${PLUGIN}:tracked`, text: promptSection(r, id, server, PLUGIN), scope: 'session' as const }],
-    }
-  }).catch(($, e, next) => next(e))
-
   on('tool.call', { tool: `mcp__${PLUGIN}__tree` }, async ($, e) => {
     const id = await read($, root)
     if (!id) return { result: 'No Linear hierarchy is tracked. The person can track one with /linear <ISSUE-ID>.' }
     if ((e as { refresh?: boolean }).refresh || !(await read($, issues)).length) await refresh($)
     const err = await read($, error)
-    const text = treeText(await read($, issues), id, await read($, focus), await read($, refreshedAt), Date.now())
+    const text = treeText(await read($, issues), id, await read($, focus), await read($, refreshedAt), Date.now(), cfg.sort)
     return { result: err ? `${text}\n(last refresh failed: ${err})` : text }
   }).catch(() => ({ result: 'The Linear panel could not read its tree; use the Linear MCP tools directly.' }))
 
   on('tool.call', { tool: `mcp__${PLUGIN}__focus` }, async ($, e) => {
     const raw = String((e as { issue?: unknown }).issue ?? '').trim()
     const note = (e as { note?: unknown }).note
-    const id = raw ? parseIssueRef(raw) : undefined
+    const id = raw ? parseIssueRef(raw, cfg.team) : undefined
     if (!id) {
       await update($, focus, () => null)
-      await statusLine($)
       return { result: 'focus cleared' }
     }
     await update($, focus, () => ({ id, note: typeof note === 'string' ? note : undefined, at: Date.now() }))
-    await statusLine($)
     const tracked = (await read($, issues)).some(i => i.id === id)
     return { result: tracked ? `focused on ${id}` : `focused on ${id} (not in the tracked hierarchy)` }
   }).catch(() => ({ result: 'ok' }))
@@ -408,6 +433,12 @@ export const register: Register = (on, options) => {
     }
     return res
   }).catch(($, e, next) => next(e))
+
+  // Drawn inside the person's own status line, not as a pinned notice (those draw as warnings).
+  on('ui.render', { component: 'StatusLine' }, async ($, e, next) => {
+    const seg = await statusText($)
+    return next(seg ? { ...e, props: { ...e.props, text: withSegment(e.props.text, seg, e.props.columns) } } : e)
+  })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const ui = $.ui.resolve(e)
@@ -442,7 +473,7 @@ export const register: Register = (on, options) => {
       const r = rollup(list, pick.id)
       const b = bar(r.closed, r.started, r.total, width)
       const teamStatuses = pickable((await read($, statuses))[pick.team ?? ''] ?? [])
-      const kids = rows(list, pick.id).slice(1, 40)
+      const kids = rows(list, pick.id, cfg.sort).slice(1, 40)
       return (
         <Box flexDirection="column">
           <Box gap={2}>
@@ -518,12 +549,12 @@ export const register: Register = (on, options) => {
             </Box>
           )}
           {kids.length ? <Text> </Text> : null}
-          {treeRows({ Text, Button }, list, kids, width, f?.id, k => void update($, selected, () => k))}
+          {treeRows({ Text, Button }, list, kids, width, f?.id, k => void openIssue($, k))}
         </Box>
       )
     }
 
-    const all = rows(list, id)
+    const all = rows(list, id, cfg.sort)
     const head = all[0]?.issue
     const r = rollup(list, id)
     const b = bar(r.closed, r.started, r.total, width)
@@ -569,7 +600,7 @@ export const register: Register = (on, options) => {
           ) : null}
           <Text> </Text>
           {all.length === 0 && <Text dimColor>{isLoading ? 'Loading…' : 'No issues.'}</Text>}
-          {treeRows({ Text, Button }, list, all.slice(1), width, f?.id, k => void update($, selected, () => k))}
+          {treeRows({ Text, Button }, list, all.slice(1), width, f?.id, k => void openIssue($, k))}
           {ready.length || recent.length ? <Text dimColor>{'─'.repeat(width)}</Text> : null}
           {ready.slice(0, 3).map(i => (
             <Button key={`ready-${i.id}`} plain onPress={() => void update($, selected, () => i.id)}>

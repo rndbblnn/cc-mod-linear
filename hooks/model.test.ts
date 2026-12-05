@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 
 import type { Issue } from '../types'
-import { diff, fetchTree, fit, legend, parseIssueRef, readyToClose, rollup, rows, toIssue, treeText, type McpCall } from './model'
+import { diff, titleRank, childrenOf, fetchTree, fit, legend, parseIssueRef, readyToClose, rollup, rows, toIssue, treeText, type McpCall } from './model'
 
 const I = (id: string, statusType: string, parentId: string | null, status = statusType): Issue => ({
   id,
@@ -84,10 +84,31 @@ test('parseIssueRef takes ids and Linear URLs', async () => {
   expect(parseIssueRef('eng-1995')).toBe('ENG-1995')
   expect(parseIssueRef('https://linear.app/acme/issue/ENG-2002/some-title')).toBe('ENG-2002')
   expect(parseIssueRef('refresh')).toBe(undefined)
+  expect(parseIssueRef('2099', 'alf')).toBe('ALF-2099')
+  expect(parseIssueRef('#2099', 'ALF')).toBe('ALF-2099')
+  expect(parseIssueRef('2099')).toBe(undefined)
+  expect(parseIssueRef('ENG-5', 'ALF')).toBe('ENG-5')
 })
 
 test('treeText marks focus and close candidates', async () => {
   const t = treeText(tree, 'A-1', { id: 'A-2', at: 0 }, 0, 0)
   expect(t).toContain('  - A-2 [started] t A-2 [2/2 closed] ← working on it')
   expect(t).toContain('parent still open: A-2')
+})
+
+test('sortBy title orders siblings by the P tag, untagged last', async () => {
+  const t = (id: string, title: string, st = 'unstarted'): Issue => ({ ...I(id, st, 'R'), title })
+  const kids = [
+    t('X-6', '[a] P3.10 — x'),
+    t('X-1', '[a · b] P2 — x', 'completed'),
+    t('X-2', 'no tag', 'started'),
+    t('X-3', '[a] P3.5 — x'),
+    t('X-4', '[b] P10 — x'),
+    t('X-5', '[a] P3 — x'),
+    t('X-7', 'APP2 is not a tag'),
+  ]
+  const order = childrenOf([I('R', 'started', null), ...kids], 'title').get('R')!.map(i => i.id)
+  expect(order).toEqual(['X-1', 'X-5', 'X-3', 'X-6', 'X-4', 'X-2', 'X-7'])
+  expect(titleRank('[midas-sync] P3.10 — y')).toEqual([3, 10])
+  expect(titleRank('Spike')).toBe(undefined)
 })

@@ -94,7 +94,7 @@ Click a row (or tab to it and press <kbd>enter</kbd>) for its detail and its own
 
 ## How Claude keeps Linear updated
 
-While a root is tracked (option `instructClaude`, on by default), the system prompt names the root and these rules:
+With option `instructClaude` (on by default), the `tree` tool's description carries these rules:
 
 - Before implementing a tracked issue: call `focus`, and move it to **In Progress** if it is in Triage/Backlog/Todo.
 - When an MR/PR is opened: move it to **In Review** and attach the link.
@@ -130,7 +130,6 @@ sequenceDiagram
 | --- | --- |
 | `session.start` | Registers `/linear` and the two tools, resumes this folder's last root, starts a 1 s tick for polling and the status line |
 | `command.run` · `linear` | Tracks a root, shows/hides the pane, refreshes, stops |
-| `prompt.compose` | Adds the tracking rules (root id and title only) as a session-scoped section |
 | `tool.call` · `tree` | Answers with the hierarchy as indented text, rollups and Claude's focus |
 | `tool.call` · `focus` | Records which issue Claude is on; the pane and status line show it |
 | `tool.call` · `save_issue` / `save_comment` | Credits Claude's write, then re-reads the touched issue (or the tree, for a new sub-issue) |
@@ -152,7 +151,7 @@ What's verified, and what isn't:
 
 - ✅ **Tree walk, ordering, connectors, rollups, diffs, legend, status picker, prompt section**: 12 unit and render tests.
 - ⚠️ **Auto mode refuses the panel's Linear calls** unless you allow them. The panel calls Linear from a slash command and a timer, outside any model turn, so auto mode's classifier has nothing to judge and refuses. Allow the tools in `permissions.allow` (see the [FAQ](#faq)).
-- ⚠️ **Another mod's `prompt.compose` hook can shadow this one.** If a mod that runs first answers without calling `next`, the tracking rules never reach Claude. The panel itself still works.
+- ℹ️ **No `prompt.compose` hook.** On Team/Enterprise orgs the built-in `cc-plugin-sec-default` seats outermost and skips every installed plugin's `prompt.compose` hook, so the rules ride in the `tree` tool description instead.
 - ⚠️ **Live-session coverage is thin.** Credited changes and Linear-side toasts are covered by tests only.
 - **One `list_issues` call per parent on each full refresh** (4 in parallel), capped at 300 issues and 8 levels. For large trees, raise `refreshSeconds`.
 - **Statuses** come from the team's workflow (`list_issue_statuses`), read once per team per session.
@@ -173,7 +172,9 @@ The tracked root is remembered per folder and resumed next session, without open
 | --- | --- | --- |
 | `mcpServer` | `linear` | The Linear MCP server, as `/mcp` names it |
 | `refreshSeconds` | `90` | Full re-read interval. `0` = manual only (`r` or `/linear refresh`) |
-| `instructClaude` | `true` | Add the tracking rules to the system prompt |
+| `instructClaude` | `true` | Add the tracking rules to the `tree` tool's description |
+| `sortBy` | `status` | Sibling order. `status`: in progress first. `title`: by the `P<n>` tag in the title (`P1`, `P2`, `P3.5`, `P3.10`…), untagged last |
+| `defaultTeam` | _(empty)_ | Team key a bare number expands to: `ALF` makes `/linear 2099` track `ALF-2099` |
 
 Set them in `/config`, or in `~/.claude/settings.json`:
 
@@ -214,7 +215,7 @@ Not unless you ask. On its own, the rules only allow In Progress, In Review and 
 <summary><b>Does it cost tokens?</b></summary>
 <br>
 
-One short, stable system prompt section while a root is tracked (cached with the rest of the prompt), plus whatever `tree` and `focus` calls Claude makes. Polling Linear costs no tokens.
+A few lines in the `tree` tool's description (cached with the rest of the prompt), plus whatever `tree` and `focus` calls Claude makes. Polling Linear costs no tokens.
 </details>
 
 <details>

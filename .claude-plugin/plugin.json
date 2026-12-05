@@ -25,8 +25,30 @@
     "instructClaude": {
       "type": "boolean",
       "title": "Have Claude keep Linear updated",
-      "description": "Tells Claude which hierarchy is tracked and to move issues to In Progress / In Review as it works on them",
+      "description": "Puts the tracking rules in the tree tool's description: move issues to In Progress / In Review as it works on them",
       "default": true
+    },
+    "defaultTeam": {
+      "type": "string",
+      "title": "Default team key",
+      "description": "Team key a bare number expands to: with ALF, `/linear 2099` tracks ALF-2099",
+      "default": ""
+    },
+    "sortBy": {
+      "type": "string",
+      "title": "Sort sub-issues by",
+      "description": "status: in progress first, then by id. title: by the P<n> phase tag in the title (P1, P2, P3.5, P3.10…), untagged issues last",
+      "options": [
+        "status",
+        "title"
+      ],
+      "default": "status"
+    },
+    "chromeProfile": {
+      "type": "string",
+      "title": "Chrome profile",
+      "description": "Chrome profile directory (e.g. \"Profile 1\", see chrome://version) to open issues in, via google-chrome --profile-directory. Empty uses the default browser (xdg-open).",
+      "default": ""
     }
   }
 }
